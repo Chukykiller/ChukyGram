@@ -111,6 +111,22 @@ body.sidebar-collapsed #expandSidebarBtn{display:flex}
   background:var(--accent);color:#fff;font-size:26px;box-shadow:var(--shadow);z-index:5}
 #sidebarWrap{position:relative;display:flex;flex-direction:column;flex:1;min-height:0}
 
+/* ---------- Bloqueo con PIN ---------- */
+#pinLock{position:fixed;inset:0;z-index:200;background:linear-gradient(160deg,#0a1236,#1c2460 55%,#3a206e);
+  display:flex;align-items:center;justify-content:center;padding:24px;color:#fff}
+#pinLock .box{text-align:center;max-width:320px;width:100%}
+#pinLock .fox{font-size:54px}
+#pinLock h2{margin:10px 0 4px}
+#pinLock .sub{color:#c7cdf5;font-size:14px;min-height:20px}
+#pinDots{display:flex;gap:12px;justify-content:center;margin:22px 0}
+#pinDots span{width:14px;height:14px;border-radius:50%;border:2px solid #fff;opacity:.85}
+#pinDots span.full{background:#f97316;border-color:#f97316}
+#pinPad{display:grid;grid-template-columns:repeat(3,72px);gap:12px;justify-content:center}
+#pinPad button{height:72px;border-radius:50%;background:rgba(255,255,255,.12);color:#fff;
+  font-size:26px;font-weight:600}
+#pinPad button:active{background:rgba(249,115,22,.55)}
+#pinPad button.ghost{background:transparent;font-size:20px}
+
 /* ---------- Conversación ---------- */
 #chatHeader{cursor:pointer}
 #chatHeader .avatar{width:42px;height:42px;font-size:16px}
@@ -216,6 +232,17 @@ input[type="checkbox"].switch:checked::after{left:22px}
 </style>
 </head>
 <body>
+
+<!-- Bloqueo con PIN -->
+<div id="pinLock" class="hidden">
+  <div class="box">
+    <div class="fox">🦊</div>
+    <h2>ChukyGram bloqueado</h2>
+    <div class="sub" id="pinMsg">Introduce tu PIN</div>
+    <div id="pinDots"></div>
+    <div id="pinPad"></div>
+  </div>
+</div>
 
 <!-- Acceso -->
 <div id="authScreen" class="screen hidden">
@@ -517,6 +544,73 @@ $('themeBtn').onclick = () => {
   document.documentElement.dataset.theme = next;
   localStorage.setItem('cg_theme', next);
 };
+
+/* Bloqueo con PIN (web/PWA; en la APK lo hace la app nativa) */
+const IS_APK = /ChukyGramAPK/.test(navigator.userAgent);
+async function pinDigest(pin, saltB64){
+  const salt = Uint8Array.from(atob(saltB64), c => c.charCodeAt(0));
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({name:'PBKDF2', salt, iterations:120000, hash:'SHA-256'}, base, 256);
+  return btoa(String.fromCharCode(...new Uint8Array(bits)));
+}
+function pinConfig(){ try{ return JSON.parse(localStorage.getItem('cg_pin') || 'null'); }catch(e){ return null; } }
+async function setPin(pin){
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const saltB64 = btoa(String.fromCharCode(...salt));
+  localStorage.setItem('cg_pin', JSON.stringify({salt:saltB64, len:pin.length, hash:await pinDigest(pin, saltB64)}));
+}
+async function checkPin(pin){
+  const cfg = pinConfig(); if(!cfg) return true;
+  return (await pinDigest(pin, cfg.salt)) === cfg.hash;
+}
+let pinEntry = '', pinFails = 0, pinLockedUntil = 0;
+function renderPinDots(){
+  const cfg = pinConfig(); const len = cfg && cfg.len ? cfg.len : Math.max(4, pinEntry.length);
+  $('pinDots').innerHTML = Array.from({length:len}, (_,i) =>
+    '<span class="' + (i < pinEntry.length ? 'full' : '') + '"></span>').join('');
+}
+function lockApp(){
+  if(IS_APK || !pinConfig()) return;
+  pinEntry = ''; $('pinMsg').textContent = 'Introduce tu PIN';
+  renderPinDots(); $('pinLock').classList.remove('hidden');
+}
+(function initPinPad(){
+  const pad = $('pinPad');
+  [1,2,3,4,5,6,7,8,9,'',0,'⌫'].forEach(k => {
+    const b = document.createElement('button');
+    b.textContent = k; if(k === '' || k === '⌫') b.className = 'ghost';
+    b.onclick = async () => {
+      if(Date.now() < pinLockedUntil) return;
+      if(k === '') return;
+      if(k === '⌫'){ pinEntry = pinEntry.slice(0,-1); renderPinDots(); return; }
+      if(pinEntry.length >= 6) return;
+      pinEntry += k; renderPinDots();
+      const cfg = pinConfig(); const target = cfg && cfg.len ? cfg.len : 4;
+      if(pinEntry.length >= target){
+        if(await checkPin(pinEntry)){
+          pinFails = 0; pinEntry = '';
+          $('pinLock').classList.add('hidden');
+        }else if(pinEntry.length >= 6 || pinEntry.length === target){
+          pinFails++; pinEntry = ''; renderPinDots();
+          if(pinFails >= 5){
+            pinLockedUntil = Date.now() + 30000; pinFails = 0;
+            $('pinMsg').textContent = 'Demasiados intentos. Espera 30 segundos.';
+          }else{
+            $('pinMsg').textContent = 'PIN incorrecto. Inténtalo de nuevo.';
+          }
+        }
+      }
+    };
+    pad.appendChild(b);
+  });
+  lockApp();
+  let hiddenAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if(document.hidden) hiddenAt = Date.now();
+    else if(hiddenAt && Date.now() - hiddenAt > 60000) lockApp();
+  });
+})();
+
 /* Panel lateral contraíble y redimensionable (solo escritorio) */
 (function initSidebar(){
   const sb = $('sidebar');
@@ -1415,6 +1509,7 @@ $('settingsBtn').onclick = async () => {
     + '<button class="menu-item" id="exportBtn">⬇️ Exportar historial cifrado (.json)</button>'
     + '<button class="menu-item" id="importBtn">⬆️ Importar historial (.json)</button>'
     + '<input type="file" id="importInput" accept="application/json,.json" class="hidden">'
+    + '<button class="menu-item" id="pinBtn">🔐 PIN de acceso' + (pinConfig() ? ' (activado)' : '') + '</button>'
     + '<button class="menu-item" id="forgetAllBtn">🗝️ Olvidar claves recordadas en este dispositivo</button>'
     + '<button class="menu-item danger" id="logoutBtn">🚪 Cerrar sesión</button>'
     + '<div class="firma"><b>(BYCHUKY®)</b></div>'
@@ -1450,6 +1545,38 @@ $('settingsBtn').onclick = async () => {
   const importInput = modal.querySelector('#importInput');
   modal.querySelector('#importBtn').onclick = () => importInput.click();
   importInput.onchange = () => { if(importInput.files[0]) importHistory(importInput.files[0]); };
+
+  modal.querySelector('#pinBtn').onclick = () => {
+    if(IS_APK){ toast('En la APK el PIN se gestiona desde el botón 🛡️ de la app.'); return; }
+    const has = !!pinConfig();
+    const m2 = openModal('<h2>PIN de acceso</h2>'
+      + '<p class="small">Bloquea ChukyGram en este dispositivo al abrirlo y al volver tras un minuto en segundo plano. Es un bloqueo local: no sustituye a la contraseña de tu cuenta ni a la de cada chat.</p>'
+      + (has ? '<div class="field"><label for="pinCur">PIN actual</label><input id="pinCur" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></div>' : '')
+      + '<div class="field"><label for="pinNew">PIN nuevo (4 a 6 dígitos)</label><input id="pinNew" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></div>'
+      + '<div class="field"><label for="pinNew2">Repite el PIN nuevo</label><input id="pinNew2" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></div>'
+      + (has ? '<button class="menu-item danger" id="pinOffBtn">🔓 Desactivar PIN</button>' : '')
+      + '<div class="actions"><button class="btn secondary" id="modalClose">Cancelar</button>'
+      + '<button class="btn" id="pinSaveBtn">Guardar</button></div>');
+    m2.querySelector('#modalClose').onclick = closeModal;
+    async function verifyCurrent(){
+      if(!has) return true;
+      const cur = m2.querySelector('#pinCur').value;
+      if(!(await checkPin(cur))){ toast('El PIN actual no es correcto.'); return false; }
+      return true;
+    }
+    m2.querySelector('#pinSaveBtn').onclick = async () => {
+      if(!(await verifyCurrent())) return;
+      const a = m2.querySelector('#pinNew').value, b = m2.querySelector('#pinNew2').value;
+      if(!/^\d{4,6}$/.test(a)) return toast('El PIN debe tener de 4 a 6 dígitos.');
+      if(a !== b) return toast('Los PIN no coinciden.');
+      await setPin(a); closeModal(); toast('PIN de acceso activado en este dispositivo.');
+    };
+    const off = m2.querySelector('#pinOffBtn');
+    if(off) off.onclick = async () => {
+      if(!(await verifyCurrent())) return;
+      localStorage.removeItem('cg_pin'); closeModal(); toast('PIN de acceso desactivado.');
+    };
+  };
   modal.querySelector('#forgetAllBtn').onclick = async () => {
     await forgetRememberedKeys().catch(()=>{});
     toast('Claves recordadas borradas de este dispositivo.');
