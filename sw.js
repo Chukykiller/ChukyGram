@@ -1,6 +1,6 @@
 /* ChukyGram service worker: solo guarda el cascarón de la app.
    Nunca cachea datos de Firebase ni mensajes descifrados. */
-const CACHE = 'chukygram-shell-v5';
+const CACHE = 'chukygram-shell-v6';
 const SHELL = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', (event) => {

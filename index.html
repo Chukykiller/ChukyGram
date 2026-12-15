@@ -340,14 +340,14 @@ input[type="checkbox"].switch:checked::after{left:22px}
       <div id="lockedView" class="hidden">
         <div class="card" style="box-shadow:none;border:1px solid var(--border)">
           <h1 style="font-size:21px">🔒 Chat cifrado</h1>
-          <p class="sub">Introduce la contraseña de este chat para desbloquearlo en este dispositivo.</p>
+          <p class="sub">Introduce la contraseña de este chat para desbloquearlo. Se pedirá de nuevo tras 5 minutos fuera del chat o de la app.</p>
           <div id="unlockError" class="error hidden"></div>
           <div class="field">
             <label for="unlockPass">Contraseña del chat</label>
             <input id="unlockPass" type="password" autocomplete="off" placeholder="Contraseña del chat">
           </div>
           <div class="switch-row">
-            <div class="grow small" style="color:var(--text)">Recordar en este dispositivo</div>
+            <div class="grow small" style="color:var(--text)">Recordar en este dispositivo<div class="small">El bloqueo de los 5 minutos también olvida la clave recordada.</div></div>
             <input type="checkbox" class="switch" id="rememberKey">
           </div>
           <button class="btn" id="unlockBtn">Desbloquear</button>
@@ -526,7 +526,7 @@ const state = {
   pins:{}, typing:{}, reads:{},
   replyTo:null, editing:null, pendingPhoto:null,
   unsubs:[], chatUnsubs:{}, msgUnsubs:[],
-  oldestLoaded:{}, loadingOlder:false, drafts:{},
+  oldestLoaded:{}, loadingOlder:false, drafts:{}, leftAt:{}, // chatId -> cuándo saliste de él
 };
 try{ state.drafts = JSON.parse(localStorage.getItem('cg_drafts')||'{}'); }catch(e){}
 const saveDrafts = () => { try{ localStorage.setItem('cg_drafts', JSON.stringify(state.drafts)); }catch(e){} };
@@ -773,7 +773,56 @@ function canDeleteMessage(chat, m){ // borrado permanente de un mensaje
   if(!chat || !m || !state.me) return false;
   return m.sender === state.me.uid || chat.createdBy === state.me.uid || isAdmin();
 }
+/* Bloqueo automático: 5 minutos fuera del chat o de la app */
+const CHAT_LOCK_MS = 5 * 60 * 1000;
+let appHiddenAt = 0;
+function markLeftChat(chatId){
+  if(chatId && state.keys[chatId]) state.leftAt[chatId] = Date.now();
+}
+function lockChat(chatId){
+  if(!chatId) return;
+  delete state.keys[chatId];
+  delete state.messages[chatId];
+  delete state.reactions[chatId];
+  delete state.leftAt[chatId];
+  if(state.chats[chatId]) state.previews[chatId] = '🔒 Chat protegido';
+  if(state.me) idbDel('chatkey:'+state.me.uid+':'+chatId).catch(()=>{});
+  if(state.currentChat === chatId){
+    $('messages').innerHTML = '';
+    $('messages').classList.add('hidden');
+    $('composerWrap').classList.add('hidden');
+    $('pinBar').classList.add('hidden');
+    $('lockedView').classList.remove('hidden');
+    $('unlockPass').value = ''; $('unlockError').classList.add('hidden');
+  }
+  renderChatList();
+}
+function lockAllChats(){
+  for(const chatId of Object.keys(state.chats)) lockChat(chatId);
+  // Claves recordadas de chats aún no cargados en la lista.
+  forgetRememberedKeys().catch(()=>{});
+}
+function chatLockExpired(chatId){
+  const t = state.leftAt[chatId];
+  return !!t && Date.now() - t >= CHAT_LOCK_MS;
+}
+document.addEventListener('visibilitychange', () => {
+  if(document.hidden){ appHiddenAt = Date.now(); return; }
+  if(appHiddenAt && Date.now() - appHiddenAt >= CHAT_LOCK_MS) lockAllChats();
+  appHiddenAt = 0;
+});
+setInterval(() => {
+  if(document.hidden){
+    if(appHiddenAt && Date.now() - appHiddenAt >= CHAT_LOCK_MS){ lockAllChats(); appHiddenAt = Date.now(); }
+    return;
+  }
+  for(const chatId of Object.keys(state.leftAt)){
+    const inside = state.currentChat === chatId && document.body.classList.contains('in-chat');
+    if(!inside && chatLockExpired(chatId)) lockChat(chatId);
+  }
+}, 30000);
 function closeChatView(){
+  markLeftChat(state.currentChat);
   state.msgUnsubs.forEach(u=>{try{u()}catch(e){}}); state.msgUnsubs=[];
   state.currentChat = null; state.replyTo = null; state.editing = null; state.pendingPhoto = null;
   document.body.classList.remove('in-chat');
@@ -787,7 +836,7 @@ function cleanupChatLocal(chatId){
   delete state.previews[chatId]; delete state.unread[chatId];
   delete state.messages[chatId]; delete state.reactions[chatId];
   delete state.pins[chatId]; delete state.typing[chatId]; delete state.reads[chatId];
-  delete state.oldestLoaded[chatId];
+  delete state.oldestLoaded[chatId]; delete state.leftAt[chatId];
   if(state.drafts[chatId] !== undefined){ delete state.drafts[chatId]; saveDrafts(); }
   try{ localStorage.removeItem('cg_name_'+chatId); }catch(e){}
   idbDel('chatkey:'+state.me.uid+':'+chatId).catch(()=>{});
@@ -843,13 +892,14 @@ function chatDisplayName(chatId){
 async function refreshChatName(chatId){
   const chat = state.chats[chatId];
   if(!chat || chat.type!=='group' || !chat.nameEnc) return;
+  if(chatLockExpired(chatId)) lockChat(chatId);
   const key = state.keys[chatId] || await recallChatKey(chatId);
   if(!key) return;
   try{
     const plain = await decryptJSON(key, chat.nameEnc, aadName(chatId));
     state.names[chatId] = plain.name;
     localStorage.setItem('cg_name_'+chatId, plain.name);
-    if(!state.keys[chatId]) state.keys[chatId] = key;
+    if(!state.keys[chatId]){ state.keys[chatId] = key; if(state.currentChat!==chatId) markLeftChat(chatId); }
   }catch(e){ /* nombre no descifrable con la clave recordada */ }
 }
 async function refreshPreviewAndUnread(chatId){
@@ -911,6 +961,9 @@ $('chatFilter').addEventListener('input', renderChatList);
 
 /* ================= Conversación ================= */
 async function openChat(chatId){
+  if(state.currentChat && state.currentChat !== chatId) markLeftChat(state.currentChat);
+  if(chatLockExpired(chatId)) lockChat(chatId);
+  delete state.leftAt[chatId];
   state.currentChat = chatId;
   state.replyTo = null; state.editing = null; state.pendingPhoto = null;
   document.body.classList.add('in-chat');
@@ -942,7 +995,7 @@ async function openChat(chatId){
     setTimeout(()=>$('unlockPass').focus(), 60);
   }
 }
-$('backBtn').onclick = (e) => { e.stopPropagation(); document.body.classList.remove('in-chat'); };
+$('backBtn').onclick = (e) => { e.stopPropagation(); markLeftChat(state.currentChat); document.body.classList.remove('in-chat'); renderChatList(); };
 $('unlockBtn').onclick = async () => {
   const chatId = state.currentChat, chat = state.chats[chatId];
   const pass = $('unlockPass').value;
@@ -951,6 +1004,7 @@ $('unlockBtn').onclick = async () => {
   try{
     const key = await unwrapChatKey(chat.keyWrap, pass);
     state.keys[chatId] = key;
+    delete state.leftAt[chatId];
     if($('rememberKey').checked) await rememberChatKey(chatId, key);
     await refreshChatName(chatId);
     await refreshPreviewAndUnread(chatId);
@@ -1911,9 +1965,7 @@ $('searchBtn').onclick = () => {
     // Cargar mensajes recientes de chats desbloqueados que aún no estén en memoria.
     for(const chatId of Object.keys(state.chats)){
       if(state.messages[chatId]?.size) continue;
-      const key = state.keys[chatId] || await recallChatKey(chatId);
-      if(!key) continue;
-      state.keys[chatId] = key;
+      if(!state.keys[chatId]) continue;
       const snap = await get(query(ref(db,'messages/'+chatId), orderByKey(), limitToLast(200))).catch(()=>null);
       if(!snap) continue;
       if(!state.messages[chatId]) state.messages[chatId] = new Map();
