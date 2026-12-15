@@ -763,6 +763,35 @@ function listenUsersAndPresence(){
   state.unsubs.push(onValue(ref(db,'users'), s => { state.users = s.val()||{}; renderChatList(); renderChatHeader(); }));
   state.unsubs.push(onValue(ref(db,'presence'), s => { state.presence = s.val()||{}; renderChatList(); renderChatHeader(); }));
 }
+/* Permisos de borrado */
+const isAdmin = () => state.myRole === 'admin';
+function canManageChat(chat){ // vaciar / eliminar el chat para todos
+  if(!chat || !state.me) return false;
+  return isAdmin() || chat.createdBy === state.me.uid || chat.type === 'direct';
+}
+function canDeleteMessage(chat, m){ // borrado permanente de un mensaje
+  if(!chat || !m || !state.me) return false;
+  return m.sender === state.me.uid || chat.createdBy === state.me.uid || isAdmin();
+}
+function closeChatView(){
+  state.msgUnsubs.forEach(u=>{try{u()}catch(e){}}); state.msgUnsubs=[];
+  state.currentChat = null; state.replyTo = null; state.editing = null; state.pendingPhoto = null;
+  document.body.classList.remove('in-chat');
+  $('chatView').classList.add('hidden');
+  $('noChat').classList.remove('hidden');
+  $('pinBar').classList.add('hidden');
+}
+function cleanupChatLocal(chatId){
+  if(state.currentChat === chatId) closeChatView();
+  delete state.chats[chatId]; delete state.keys[chatId]; delete state.names[chatId];
+  delete state.previews[chatId]; delete state.unread[chatId];
+  delete state.messages[chatId]; delete state.reactions[chatId];
+  delete state.pins[chatId]; delete state.typing[chatId]; delete state.reads[chatId];
+  delete state.oldestLoaded[chatId];
+  if(state.drafts[chatId] !== undefined){ delete state.drafts[chatId]; saveDrafts(); }
+  try{ localStorage.removeItem('cg_name_'+chatId); }catch(e){}
+  idbDel('chatkey:'+state.me.uid+':'+chatId).catch(()=>{});
+}
 function listenMyChats(){
   state.unsubs.push(onValue(ref(db,'userChats/'+state.me.uid), (snap) => {
     const ids = snap.exists() ? Object.keys(snap.val()).filter(k=>snap.val()[k]) : [];
@@ -770,7 +799,8 @@ function listenMyChats(){
     for(const id of Object.keys(state.chatUnsubs)){
       if(!ids.includes(id)){
         state.chatUnsubs[id].forEach(u=>{try{u()}catch(e){}});
-        delete state.chatUnsubs[id]; delete state.chats[id];
+        delete state.chatUnsubs[id];
+        cleanupChatLocal(id);
       }
     }
     renderChatList();
@@ -779,7 +809,8 @@ function listenMyChats(){
 function listenChat(chatId){
   const unsubs = [];
   unsubs.push(onValue(ref(db,'chats/'+chatId), async (snap) => {
-    if(!snap.exists()){ delete state.chats[chatId]; renderChatList(); return; }
+    if(!snap.exists()){ cleanupChatLocal(chatId); renderChatList(); return; }
+    if(!snap.val().members?.[state.me.uid]){ cleanupChatLocal(chatId); renderChatList(); return; }
     state.chats[chatId] = snap.val();
     await refreshChatName(chatId);
     await refreshPreviewAndUnread(chatId);
@@ -1005,8 +1036,15 @@ async function loadMessages(chatId){
     map.set(c.key, await decryptMessage(chatId,c.key,c.val()));
     renderMessages(false);
   };
+  const onRemove = (c) => {
+    map.delete(c.key);
+    if(state.reactions[chatId]) delete state.reactions[chatId][c.key];
+    if(state.currentChat===chatId){ renderMessages(false); renderPin(); }
+    refreshPreviewAndUnread(chatId).then(renderChatList);
+  };
   state.msgUnsubs.push(onChildAdded(liveQ, onAdd));
   state.msgUnsubs.push(onChildChanged(liveQ, onChange));
+  state.msgUnsubs.push(onChildRemoved(liveQ, onRemove));
   state.msgUnsubs.push(onValue(ref(db,'reactions/'+chatId), async (snap) => {
     const raw = snap.val()||{}; const out = {};
     for(const [msgId, byUser] of Object.entries(raw)){
@@ -1269,7 +1307,7 @@ function openMsgMenu(msgId, x, y){
     + (m.plain?.text ? '<button class="menu-item" data-act="copy">📋 Copiar texto</button>' : '')
     + '<button class="menu-item" data-act="pin">📌 Fijar mensaje</button>'
     + (mine && !m.deleted && m.plain?.type==='text' ? '<button class="menu-item" data-act="edit">✏️ Editar</button>' : '')
-    + (mine && !m.deleted ? '<button class="menu-item danger" data-act="delete">🗑️ Eliminar</button>' : '')
+    + (canDeleteMessage(state.chats[chatId], m) ? '<button class="menu-item danger" data-act="delete">🗑️ Eliminar para todos</button>' : '')
     + seenByHtml(chatId,m);
   document.body.appendChild(menu);
   const mw = 230, mh = menu.offsetHeight || 300;
@@ -1286,9 +1324,15 @@ function openMsgMenu(msgId, x, y){
     }
     if(act==='edit'){ state.editing=m; state.replyTo=null; $('msgInput').value=m.plain.text||''; autoGrow(); updateReplyBar(); $('msgInput').focus(); }
     if(act==='delete'){
-      if(!confirm('¿Eliminar este mensaje para todos?')) return;
-      try{ await update(ref(db,'messages/'+chatId+'/'+msgId), {deleted:true, payload:null, editedAt:Date.now()}); }
-      catch(e){ toast(authErrorEs(e)); }
+      if(!confirm('¿Eliminar este mensaje para todos de forma permanente?\n\nSe borrará del servidor (texto o foto y sus reacciones) y no se podrá recuperar.')) return;
+      try{
+        const paths = {};
+        paths['messages/'+chatId+'/'+msgId] = null;
+        paths['reactions/'+chatId+'/'+msgId] = null;
+        if(state.pins[chatId]?.msgId === msgId) paths['pins/'+chatId] = null;
+        await update(ref(db), paths);
+        toast('Mensaje eliminado para todos.');
+      }catch(e){ toast(authErrorEs(e)); }
     }
   });
 }
@@ -1443,6 +1487,9 @@ function chatInfoModal(){
     + (chat.type==='group' && state.keys[chatId] ? '<button class="menu-item" id="renameBtn">✏️ Cambiar nombre del grupo</button>' : '')
     + (state.keys[chatId] ? '<button class="menu-item" id="changePassBtn">🔑 Cambiar contraseña del chat</button>' : '')
     + '<button class="menu-item" id="forgetKeyBtn">🗝️ Olvidar clave recordada en este dispositivo</button>'
+    + (canManageChat(chat) ? '<button class="menu-item danger" id="clearHistoryBtn">🧹 Vaciar historial para todos</button>' : '')
+    + (canManageChat(chat) ? '<button class="menu-item danger" id="deleteChatBtn">🗑️ Eliminar '+(chat.type==='group'?'grupo':'chat')+' para todos</button>' : '')
+    + '<button class="menu-item danger" id="leaveChatBtn">🚪 '+(chat.type==='group'?'Salir del grupo':'Eliminar chat para mí')+'</button>'
     + '<div class="actions"><button class="btn secondary" id="modalClose">Cerrar</button></div>');
   modal.querySelector('#modalClose').onclick = closeModal;
   const renameBtn = modal.querySelector('#renameBtn');
@@ -1494,6 +1541,74 @@ function chatInfoModal(){
     closeModal(); openChat(chatId);
     toast('Clave olvidada en este dispositivo.');
   };
+  const clearBtn = modal.querySelector('#clearHistoryBtn');
+  if(clearBtn) clearBtn.onclick = async () => {
+    if(!confirm('¿Vaciar el historial de «'+chatDisplayName(chatId)+'» para todos?\n\nSe borrarán permanentemente todos los mensajes, fotos, reacciones y el mensaje fijado. El chat, los miembros y su contraseña se conservan. No se puede deshacer.')) return;
+    clearBtn.disabled = true;
+    try{
+      const paths = {};
+      paths['messages/'+chatId] = null;
+      paths['reactions/'+chatId] = null;
+      paths['pins/'+chatId] = null;
+      paths['chats/'+chatId+'/lastMessageAt'] = Date.now();
+      await update(ref(db), paths);
+      state.messages[chatId] = new Map(); state.reactions[chatId] = {};
+      state.pins[chatId] = null; state.previews[chatId] = ''; state.unread[chatId] = 0;
+      state.oldestLoaded[chatId] = null;
+      closeModal(); renderMessages(false); renderPin(); renderChatList();
+      toast('Historial vaciado para todos.');
+    }catch(e){ toast(authErrorEs(e)); clearBtn.disabled = false; }
+  };
+  const deleteBtn = modal.querySelector('#deleteChatBtn');
+  if(deleteBtn) deleteBtn.onclick = async () => {
+    const word = prompt('Vas a eliminar «'+chatDisplayName(chatId)+'» PARA TODOS: mensajes, fotos, reacciones, fijados y el propio chat desaparecerán del servidor y de la lista de todos los miembros. No se puede deshacer.\n\nEscribe ELIMINAR para confirmar:');
+    if(word !== 'ELIMINAR') return;
+    deleteBtn.disabled = true;
+    try{
+      const paths = {};
+      paths['messages/'+chatId] = null;
+      paths['reactions/'+chatId] = null;
+      paths['pins/'+chatId] = null;
+      paths['typing/'+chatId] = null;
+      paths['reads/'+chatId] = null;
+      paths['chats/'+chatId] = null;
+      for(const uid of members) paths['userChats/'+uid+'/'+chatId] = null;
+      await update(ref(db), paths);
+      closeModal();
+      toast((chat.type==='group'?'Grupo':'Chat')+' eliminado para todos.');
+    }catch(e){ toast(authErrorEs(e)); deleteBtn.disabled = false; }
+  };
+  modal.querySelector('#leaveChatBtn').onclick = async () => {
+    const lastOne = members.length <= 1;
+    const msg = (lastOne && canManageChat(chat))
+      ? 'Eres el único miembro: al salir, el chat se eliminará por completo. ¿Continuar?'
+      : (chat.type==='group'
+        ? '¿Salir de «'+chatDisplayName(chatId)+'»? Dejarás de verlo y de recibir mensajes; el grupo seguirá existiendo para los demás.'
+        : '¿Eliminar este chat para ti? Dejará de aparecer en tu lista; la otra persona lo conservará.');
+    if(!confirm(msg)) return;
+    try{
+      if(lastOne && canManageChat(chat)){
+        const paths = {};
+        paths['messages/'+chatId] = null;
+        paths['reactions/'+chatId] = null;
+        paths['pins/'+chatId] = null;
+        paths['typing/'+chatId] = null;
+        paths['reads/'+chatId] = null;
+        paths['chats/'+chatId] = null;
+        paths['userChats/'+state.me.uid+'/'+chatId] = null;
+        await update(ref(db), paths);
+      }else{
+        const paths = {};
+        paths['userChats/'+state.me.uid+'/'+chatId] = null;
+        paths['chats/'+chatId+'/members/'+state.me.uid] = null;
+        paths['typing/'+chatId+'/'+state.me.uid] = null;
+        paths['reads/'+chatId+'/'+state.me.uid] = null;
+        await update(ref(db), paths);
+      }
+      closeModal();
+      toast(chat.type==='group' ? 'Has salido del grupo.' : 'Chat eliminado para ti.');
+    }catch(e){ toast(authErrorEs(e)); }
+  };
 }
 
 /* ================= Ajustes ================= */
@@ -1511,6 +1626,10 @@ $('settingsBtn').onclick = async () => {
     + '<input type="file" id="importInput" accept="application/json,.json" class="hidden">'
     + '<button class="menu-item" id="pinBtn">🔐 PIN de acceso' + (pinConfig() ? ' (activado)' : '') + '</button>'
     + '<button class="menu-item" id="forgetAllBtn">🗝️ Olvidar claves recordadas en este dispositivo</button>'
+    + '<div style="margin:16px 4px 4px;font-weight:700">💾 Memoria y datos</div>'
+    + '<div class="small" id="storageInfo" style="margin:0 4px 8px">Calculando el espacio usado en este dispositivo…</div>'
+    + '<button class="menu-item danger" id="clearMemoryBtn">🧹 Borrar memoria de este dispositivo</button>'
+    + '<div class="small" style="margin:4px">Borra las claves de chat recordadas, los borradores, los nombres de grupo en caché y la caché de la app en este dispositivo. No cierra tu sesión, no quita el PIN ni el tema, y no borra nada del servidor: solo te pedirá la contraseña de cada chat la próxima vez que lo abras. Los mensajes y fotos viven en el servidor (Firebase), no en el móvil.</div>'
     + '<button class="menu-item danger" id="logoutBtn">🚪 Cerrar sesión</button>'
     + '<div class="firma"><b>(BYCHUKY®)</b></div>'
     + '<div class="actions"><button class="btn secondary" id="modalClose">Cerrar</button></div>');
@@ -1580,6 +1699,58 @@ $('settingsBtn').onclick = async () => {
   modal.querySelector('#forgetAllBtn').onclick = async () => {
     await forgetRememberedKeys().catch(()=>{});
     toast('Claves recordadas borradas de este dispositivo.');
+  };
+  const fmtBytes = (n) => n < 1024 ? n+' B'
+    : n < 1024*1024 ? (n/1024).toFixed(1).replace('.',',')+' KB'
+    : (n/1024/1024).toFixed(2).replace('.',',')+' MB';
+  async function refreshStorageInfo(){
+    const el = modal.querySelector('#storageInfo'); if(!el) return;
+    let local = 0, names = 0;
+    try{
+      for(let i=0;i<localStorage.length;i++){
+        const k = localStorage.key(i);
+        if(k && k.startsWith('cg_')) local += (k.length + (localStorage.getItem(k)||'').length) * 2;
+        if(k && k.startsWith('cg_name_')) names++;
+      }
+    }catch(e){}
+    const drafts = Object.keys(state.drafts).filter(k=>state.drafts[k]).length;
+    let txt = 'En este dispositivo: datos locales ≈ '+fmtBytes(local)
+      + ' ('+drafts+' borrador'+(drafts===1?'':'es')+', '+names+' nombre'+(names===1?'':'s')+' de grupo en caché, claves recordadas y caché de la app).';
+    try{
+      if(navigator.storage && navigator.storage.estimate){
+        const est = await navigator.storage.estimate();
+        if(est && typeof est.usage === 'number')
+          txt += ' Uso total estimado por el navegador: '+fmtBytes(est.usage)
+            + (est.quota ? ' de '+fmtBytes(est.quota)+' disponibles para esta web.' : '.');
+      }
+    }catch(e){}
+    el.textContent = txt;
+  }
+  refreshStorageInfo();
+  modal.querySelector('#clearMemoryBtn').onclick = async () => {
+    if(!confirm('¿Borrar la memoria de ChukyGram en este dispositivo?\n\nSe eliminarán las claves de chat recordadas, los borradores, los nombres en caché y la caché de la app. No se cierra tu sesión ni se quita el PIN o el tema, y no se borra nada del servidor. La próxima vez que abras cada chat te pedirá su contraseña.')) return;
+    try{
+      await forgetRememberedKeys().catch(()=>{});
+      await idbDel('deviceKey').catch(()=>{});
+      state.drafts = {}; try{ localStorage.removeItem('cg_drafts'); }catch(e){}
+      try{
+        const drop = [];
+        for(let i=0;i<localStorage.length;i++){
+          const k = localStorage.key(i);
+          if(k && k.startsWith('cg_name_')) drop.push(k);
+        }
+        drop.forEach(k=>localStorage.removeItem(k));
+      }catch(e){}
+      state.keys = {}; state.names = {}; state.messages = {}; state.reactions = {};
+      if('caches' in window){
+        const keys = await caches.keys().catch(()=>[]);
+        await Promise.all(keys.map(k=>caches.delete(k).catch(()=>{})));
+      }
+      const cur = state.currentChat;
+      closeModal(); renderChatList();
+      if(cur && state.chats[cur]) openChat(cur);
+      toast('Memoria de este dispositivo borrada.');
+    }catch(e){ toast('No se pudo borrar toda la memoria local.'); }
   };
   modal.querySelector('#logoutBtn').onclick = async () => {
     closeModal();
