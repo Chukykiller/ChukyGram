@@ -947,7 +947,7 @@ function renderChatList(){
     const dot = other && isOnline(other) ? '<span class="dot"></span>' : '';
     const icon = chat.type==='group' ? '👥' : initials(name);
     const unread = state.unread[id]||0;
-    return '<div class="chat-item'+(state.currentChat===id?' active':'')+'" data-chat="'+id+'">'
+    return '<div class="chat-item'+(state.currentChat===id?' active':'')+'" data-chat="'+esc(id)+'">'
       + '<div class="avatar" style="background:'+avColor(id)+'">'+esc(icon)+dot+'</div>'
       + '<div class="chat-meta"><div class="chat-name">'+esc(name)+'</div>'
       + '<div class="chat-preview">'+esc(state.previews[id]||'')+'</div></div>'
@@ -1104,7 +1104,7 @@ async function loadMessages(chatId){
     for(const [msgId, byUser] of Object.entries(raw)){
       out[msgId] = {};
       for(const [uid,payload] of Object.entries(byUser)){
-        try{ out[msgId][uid] = (await decryptJSON(state.keys[chatId], payload, aadReaction(chatId,msgId,uid))).emoji; }
+        try{ const em=(await decryptJSON(state.keys[chatId], payload, aadReaction(chatId,msgId,uid))).emoji; if(REACTIONS.includes(em)) out[msgId][uid]=em; }
         catch(e){ /* reacción no descifrable */ }
       }
     }
@@ -1164,19 +1164,19 @@ function renderMessages(scrollBottom){
     }else if(m.plain){
       if(m.plain.replyTo)
         inner += '<div class="reply-quote" data-goto="'+esc(m.plain.replyTo.id)+'"><b>'+esc(userName(m.plain.replyTo.sender))+'</b><span>'+esc(m.plain.replyTo.text||'')+'</span></div>';
-      if(m.plain.type==='photo' && m.plain.photo)
-        inner += '<img class="msg-photo" data-photo="'+m.id+'" src="data:'+esc(m.plain.photo.thumbMime||'image/jpeg')+';base64,'+m.plain.photo.thumb+'" alt="Foto">';
+      if(m.plain.type==='photo' && m.plain.photo && /^[A-Za-z0-9+/=]+$/.test(m.plain.photo.thumb||''))
+        inner += '<img class="msg-photo" data-photo="'+esc(m.id)+'" src="data:'+(['image/jpeg','image/png','image/webp'].includes(m.plain.photo.thumbMime)?m.plain.photo.thumbMime:'image/jpeg')+';base64,'+m.plain.photo.thumb+'" alt="Foto">';
       if(m.plain.text) inner += '<div class="msg-text">'+esc(m.plain.text)+'</div>';
     }
     const reacts = state.reactions[chatId]?.[m.id] || {};
     const counts = {};
     for(const [uid,emoji] of Object.entries(reacts)) (counts[emoji] = counts[emoji]||[]).push(uid);
     const reactHtml = Object.entries(counts).map(([emoji,uids]) =>
-      '<span class="reaction'+(uids.includes(state.me.uid)?' mine':'')+'" data-react="'+esc(emoji)+'" data-msg="'+m.id+'" title="'+esc(uids.map(userName).join(', '))+'">'+emoji+(uids.length>1?' '+uids.length:'')+'</span>').join('');
+      '<span class="reaction'+(uids.includes(state.me.uid)?' mine':'')+'" data-react="'+esc(emoji)+'" data-msg="'+esc(m.id)+'" title="'+esc(uids.map(userName).join(', '))+'">'+esc(emoji)+(uids.length>1?' '+uids.length:'')+'</span>').join('');
     if(reactHtml) inner += '<div class="reactions">'+reactHtml+'</div>';
     inner += '<span class="msg-meta">'+(m.editedAt?'editado ':'')+fmtTime(m.createdAt)
       + '<span class="ticks">'+seenLabel(chatId,m)+'</span></span>';
-    html += '<div class="msg-row'+(mine?' mine':'')+'" data-row="'+m.id+'"><div class="bubble" data-bubble="'+m.id+'">'+inner+'</div></div>';
+    html += '<div class="msg-row'+(mine?' mine':'')+'" data-row="'+esc(m.id)+'"><div class="bubble" data-bubble="'+esc(m.id)+'">'+inner+'</div></div>';
   }
   box.innerHTML = html || '<div class="empty">Todavía no hay mensajes.<br>Escribe el primero 👇</div>';
   box.querySelectorAll('[data-bubble]').forEach(el => {
@@ -1422,7 +1422,7 @@ $('fab').onclick = () => {
     + '<button class="menu-item" id="newGroupBtn">👥 Crear grupo</button>'
     + '<div class="small" style="margin:12px 4px 4px">O escribe a un amigo:</div>'
     + (users.length ? users.map(u =>
-        '<div class="user-row" data-user="'+u.uid+'"><div class="avatar" style="background:'+avColor(u.uid)+'">'
+        '<div class="user-row" data-user="'+esc(u.uid)+'"><div class="avatar" style="background:'+avColor(u.uid)+'">'
         + esc(initials(u.name)) + (isOnline(u.uid)?'<span class="dot"></span>':'') + '</div>'
         + '<div class="grow"><div style="font-weight:600">'+esc(u.name)+'</div>'
         + '<div class="small">'+(isOnline(u.uid)?'en línea':'desconectado')+'</div></div></div>').join('')
@@ -1460,7 +1460,7 @@ function newGroupModal(users){
     + '<input id="groupName" type="text" maxlength="60" placeholder="Ej.: Los de siempre"></div>'
     + '<div class="small" style="margin:8px 4px">Miembros</div>'
     + (users.length ? users.map(u =>
-        '<div class="user-row" data-user="'+u.uid+'"><div class="avatar" style="background:'+avColor(u.uid)+'">'+esc(initials(u.name))+'</div>'
+        '<div class="user-row" data-user="'+esc(u.uid)+'"><div class="avatar" style="background:'+avColor(u.uid)+'">'+esc(initials(u.name))+'</div>'
         + '<div class="grow" style="font-weight:600">'+esc(u.name)+'</div><div class="check"></div></div>').join('')
       : '<div class="empty">No hay amigos autorizados todavía.</div>')
     + '<div style="height:12px"></div>' + passwordFields('group','Contraseña del grupo')
